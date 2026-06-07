@@ -1,4 +1,5 @@
 require('dotenv').config();
+
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
@@ -27,47 +28,120 @@ function hashSHA256(value) {
 // Função para normalizar telefone brasileiro
 function normalizePhone(phone) {
   if (!phone) return null;
-  
-  // Remove tudo que não for número
-  let cleaned = phone.replace(/\D/g, '');
-  
-  // Se for telefone brasileiro sem código do país (tem 10 ou 11 dígitos), adiciona 55
+
+  let cleaned = String(phone).replace(/\D/g, '');
+
+  // Remove prefixo internacional duplicado, se vier como 0055...
+  if (cleaned.startsWith('0055')) {
+    cleaned = cleaned.slice(2);
+  }
+
+  // Se vier como 0 + DDD + número, remove o zero inicial
+  if (cleaned.length === 11 && cleaned.startsWith('0')) {
+    cleaned = cleaned.slice(1);
+  }
+
+  // Se for telefone brasileiro sem código do país, adiciona 55
   if (cleaned.length === 10 || cleaned.length === 11) {
     cleaned = '55' + cleaned;
   }
-  
+
+  // Brasil com DDI deve ter 12 ou 13 dígitos: 55 + DDD + telefone
+  if (!cleaned.startsWith('55')) return null;
+  if (cleaned.length < 12 || cleaned.length > 13) return null;
+
   return cleaned;
 }
 
 // Função para normalizar email
 function normalizeEmail(email) {
   if (!email) return null;
-  return email.trim().toLowerCase();
+
+  const normalized = String(email).trim().toLowerCase();
+
+  // Validação simples para evitar enviar lixo para a Meta
+  if (!normalized.includes('@') || !normalized.includes('.')) return null;
+
+  return normalized;
 }
 
 // Função para normalizar nome
 function normalizeName(name) {
   if (!name) return null;
-  return name.trim().toLowerCase();
+
+  return String(name)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '') // remove acentos
+    .replace(/[^a-zA-Z\s]/g, ' ') // remove números/símbolos
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
 // Função para separar primeiro nome e sobrenome
 function splitName(fullName) {
   if (!fullName) return { firstName: null, lastName: null };
-  
+
   const normalized = normalizeName(fullName);
+  if (!normalized) return { firstName: null, lastName: null };
+
   const parts = normalized.split(' ').filter(p => p.length > 0);
-  
+
   if (parts.length === 0) {
     return { firstName: null, lastName: null };
-  } else if (parts.length === 1) {
-    return { firstName: parts[0], lastName: null };
-  } else {
-    return {
-      firstName: parts[0],
-      lastName: parts.slice(1).join(' ')
-    };
   }
+
+  if (parts.length === 1) {
+    return { firstName: parts[0], lastName: null };
+  }
+
+  return {
+    firstName: parts[0],
+    lastName: parts.slice(1).join(' ')
+  };
+}
+
+// Função auxiliar para ler valores de campos personalizados da Kommo
+function getCustomFieldValue(contact, acceptedCodes = [], acceptedNames = []) {
+  if (!contact || !Array.isArray(contact.custom_fields_values)) return null;
+
+  for (const field of contact.custom_fields_values) {
+    const fieldCode = String(field.field_code || '').toLowerCase();
+    const fieldName = String(field.field_name || '').toLowerCase();
+
+    const matchesCode = acceptedCodes.some(code => fieldCode === String(code).toLowerCase());
+    const matchesName = acceptedNames.some(name => fieldName.includes(String(name).toLowerCase()));
+
+    if ((matchesCode || matchesName) && Array.isArray(field.values) && field.values.length > 0) {
+      const found = field.values.find(item => item && item.value);
+      if (found && found.value) return String(found.value).trim();
+    }
+  }
+
+  return null;
+}
+
+// Normaliza fbc/fbp. Esses parâmetros NÃO devem ser hasheados.
+function normalizeMetaCookie(value) {
+  if (!value) return null;
+  const cleaned = String(value).trim();
+  if (!cleaned) return null;
+  return cleaned;
+}
+
+// Se futuramente você salvar fbclid na Kommo, transformamos em fbc.
+// Formato: fb.1.timestamp.fbclid
+function createFbcFromFbclid(fbclid) {
+  if (!fbclid) return null;
+
+  const value = String(fbclid).trim();
+  if (!value) return null;
+
+  // Se já veio no formato fbc, mantém
+  if (value.startsWith('fb.')) return value;
+
+  const timestampMs = Date.now();
+  return `fb.1.${timestampMs}.${value}`;
 }
 
 // Função para extrair lead_id do payload do webhook
@@ -81,7 +155,7 @@ function extractLeadId(body) {
     () => body.leads?.[0]?.id,
     () => body.id
   ];
-  
+
   for (const pathFn of paths) {
     try {
       const id = pathFn();
@@ -90,103 +164,125 @@ function extractLeadId(body) {
       continue;
     }
   }
-  
+
   return null;
 }
 
 // Função para buscar lead na Kommo
 async function getLeadFromKommo(leadId) {
   const url = `https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/leads/${leadId}?with=contacts`;
-  
+
   console.log(`[KOMMO] Buscando lead ${leadId}...`);
-  
+
   const response = await axios.get(url, {
     headers: {
       'Authorization': `Bearer ${KOMMO_LONG_LIVED_TOKEN}`,
       'Content-Type': 'application/json'
     }
   });
-  
+
   return response.data;
 }
 
 // Função para buscar contato na Kommo
 async function getContactFromKommo(contactId) {
   const url = `https://${KOMMO_SUBDOMAIN}.kommo.com/api/v4/contacts/${contactId}`;
-  
+
   console.log(`[KOMMO] Buscando contato ${contactId}...`);
-  
+
   const response = await axios.get(url, {
     headers: {
       'Authorization': `Bearer ${KOMMO_LONG_LIVED_TOKEN}`,
       'Content-Type': 'application/json'
     }
   });
-  
+
   return response.data;
 }
 
 // Função para extrair dados de contato
 function extractContactData(contact) {
-  let email = null;
-  let phone = null;
-  let name = contact.name || null;
-  
-  // Busca email nos custom_fields_values
-  if (contact.custom_fields_values) {
-    for (const field of contact.custom_fields_values) {
-      if (field.field_code === 'EMAIL' && field.values && field.values.length > 0) {
-        email = field.values[0].value;
-      }
-      if (field.field_code === 'PHONE' && field.values && field.values.length > 0) {
-        phone = field.values[0].value;
-      }
-    }
-  }
-  
-  return { name, email, phone };
+  const name = contact?.name || null;
+
+  const email = getCustomFieldValue(
+    contact,
+    ['EMAIL'],
+    ['email', 'e-mail']
+  );
+
+  const phone = getCustomFieldValue(
+    contact,
+    ['PHONE'],
+    ['telefone', 'phone', 'celular', 'whatsapp', 'whats']
+  );
+
+  // Campos preparados para quando você salvar esses dados na Kommo futuramente
+  const fbc = getCustomFieldValue(
+    contact,
+    ['FBC', '_FBC'],
+    ['fbc', '_fbc', 'facebook click id', 'fb click id']
+  );
+
+  const fbp = getCustomFieldValue(
+    contact,
+    ['FBP', '_FBP'],
+    ['fbp', '_fbp', 'facebook browser id']
+  );
+
+  const fbclid = getCustomFieldValue(
+    contact,
+    ['FBCLID'],
+    ['fbclid', 'facebook click', 'click id']
+  );
+
+  return { name, email, phone, fbc, fbp, fbclid };
 }
 
 // Função para enviar evento para Meta Conversions API
-async function sendEventToMeta(leadId, userData, customData) {
+async function sendEventToMeta(leadId, userData, customData, eventId) {
   const url = `https://graph.facebook.com/v19.0/${META_PIXEL_ID}/events`;
   const timestamp = Math.floor(Date.now() / 1000);
-  
+
+  const finalEventId = eventId || `kommo_${EVENT_NAME.toLowerCase()}_${leadId}`;
+
   const payload = {
     data: [
       {
         event_name: EVENT_NAME,
         event_time: timestamp,
         action_source: 'system_generated',
-        event_id: `kommo_${leadId}_${timestamp}`,
+        event_id: finalEventId,
         user_data: userData,
         custom_data: customData
       }
     ],
     access_token: META_ACCESS_TOKEN
   };
-  
+
   // Adiciona test_event_code se configurado
   if (META_TEST_EVENT_CODE) {
     payload.test_event_code = META_TEST_EVENT_CODE;
   }
-  
+
   console.log('[META] Enviando evento para Conversions API...');
-  console.log('[META] Event ID:', payload.data[0].event_id);
-  
+  console.log('[META] Event ID:', finalEventId);
+
   const response = await axios.post(url, payload, {
     headers: {
       'Content-Type': 'application/json'
     }
   });
-  
-  return response.data;
+
+  return {
+    response: response.data,
+    event_id: finalEventId
+  };
 }
 
 // Endpoint de health check
 app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'OK', 
+  res.json({
+    status: 'OK',
     service: 'Kommo-Meta Integration',
     timestamp: new Date().toISOString()
   });
@@ -196,96 +292,112 @@ app.get('/health', (req, res) => {
 app.post('/webhook/kommo', async (req, res) => {
   console.log('\n=== WEBHOOK RECEBIDO ===');
   console.log('Timestamp:', new Date().toISOString());
-  
+
   try {
     // Log do payload completo (útil para debug)
     console.log('[WEBHOOK] Payload recebido:', JSON.stringify(req.body, null, 2));
-    
+
     // Extrai lead_id do payload
     const leadId = extractLeadId(req.body);
-    
+
     if (!leadId) {
       console.error('[ERRO] lead_id não encontrado no payload');
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'lead_id não encontrado no payload do webhook',
-        received: req.body 
+        received: req.body
       });
     }
-    
+
     console.log('[WEBHOOK] lead_id encontrado:', leadId);
-    
+
     // Busca dados do lead na Kommo
     const leadData = await getLeadFromKommo(leadId);
     console.log('[KOMMO] Lead encontrado:', leadData.name || 'sem nome');
-    
+
     // Verifica se há contatos relacionados
     if (!leadData._embedded?.contacts || leadData._embedded.contacts.length === 0) {
       console.error('[ERRO] Nenhum contato encontrado para o lead');
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Nenhum contato encontrado para o lead',
-        lead_id: leadId 
+        lead_id: leadId
       });
     }
-    
+
     // Pega o primeiro contato
     const firstContactId = leadData._embedded.contacts[0].id;
     console.log('[KOMMO] Primeiro contato ID:', firstContactId);
-    
+
     // Busca dados completos do contato
     const contactData = await getContactFromKommo(firstContactId);
     console.log('[KOMMO] Contato encontrado:', contactData.name || 'sem nome');
-    
-    // Extrai email, telefone e nome
-    const { name, email, phone } = extractContactData(contactData);
-    
+
+    // Extrai dados do contato
+    const { name, email, phone, fbc, fbp, fbclid } = extractContactData(contactData);
+
     console.log('[DADOS] Nome encontrado:', name ? '✓' : '✗');
     console.log('[DADOS] Email encontrado:', email ? '✓' : '✗');
     console.log('[DADOS] Telefone encontrado:', phone ? '✓' : '✗');
-    
+    console.log('[DADOS] FBC encontrado:', fbc ? '✓' : '✗');
+    console.log('[DADOS] FBP encontrado:', fbp ? '✓' : '✗');
+    console.log('[DADOS] FBCLID encontrado:', fbclid ? '✓' : '✗');
+
     // Valida se tem ao menos email ou telefone
     if (!email && !phone) {
       console.error('[ERRO] Contato não possui email nem telefone');
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Contato não possui email nem telefone para enviar à Meta',
         lead_id: leadId,
         contact_id: firstContactId
       });
     }
-    
+
     // Normaliza dados
     const normalizedEmail = normalizeEmail(email);
     const normalizedPhone = normalizePhone(phone);
     const { firstName, lastName } = splitName(name);
-    
+    const normalizedFbc = normalizeMetaCookie(fbc) || createFbcFromFbclid(fbclid);
+    const normalizedFbp = normalizeMetaCookie(fbp);
+
     console.log('[NORMALIZAÇÃO] Email:', normalizedEmail ? 'normalizado' : 'não disponível');
     console.log('[NORMALIZAÇÃO] Telefone:', normalizedPhone ? 'normalizado' : 'não disponível');
     console.log('[NORMALIZAÇÃO] Primeiro nome:', firstName || 'não disponível');
     console.log('[NORMALIZAÇÃO] Sobrenome:', lastName || 'não disponível');
-    
-    // Aplica hash SHA256
+    console.log('[NORMALIZAÇÃO] FBC:', normalizedFbc ? 'disponível' : 'não disponível');
+    console.log('[NORMALIZAÇÃO] FBP:', normalizedFbp ? 'disponível' : 'não disponível');
+
+    // Aplica hash SHA256 nos dados pessoais exigidos pela Meta
     const userData = {};
-    
+
     if (normalizedEmail) {
       userData.em = [hashSHA256(normalizedEmail)];
     }
-    
+
     if (normalizedPhone) {
       userData.ph = [hashSHA256(normalizedPhone)];
     }
-    
+
     if (firstName) {
       userData.fn = [hashSHA256(firstName)];
     }
-    
+
     if (lastName) {
       userData.ln = [hashSHA256(lastName)];
     }
-    
-    // Sempre incluir external_id
+
+    // Sempre incluir external_id. Mantemos estável por lead.
     userData.external_id = [hashSHA256(leadId.toString())];
-    
+
+    // fbc/fbp não são dados pessoais e NÃO devem ser hasheados
+    if (normalizedFbc) {
+      userData.fbc = normalizedFbc;
+    }
+
+    if (normalizedFbp) {
+      userData.fbp = normalizedFbp;
+    }
+
     console.log('[HASH] Dados hashados com sucesso');
-    
+
     // Prepara custom_data
     const customData = {
       currency: EVENT_CURRENCY,
@@ -294,33 +406,36 @@ app.post('/webhook/kommo', async (req, res) => {
       source: 'Kommo',
       stage: 'FECHADO-GANHO'
     };
-    
+
+    // Event ID estável para evitar duplicidade do mesmo lead em caso de reenvio
+    const eventId = `kommo_${EVENT_NAME.toLowerCase()}_${leadId}`;
+
     // Envia para Meta Conversions API
-    const metaResponse = await sendEventToMeta(leadId, userData, customData);
-    
-    console.log('[META] Resposta da Meta:', JSON.stringify(metaResponse, null, 2));
+    const metaResult = await sendEventToMeta(leadId, userData, customData, eventId);
+
+    console.log('[META] Resposta da Meta:', JSON.stringify(metaResult.response, null, 2));
     console.log('[SUCESSO] Evento enviado com sucesso!');
     console.log('=== FIM DO PROCESSAMENTO ===\n');
-    
+
     // Retorna sucesso
     res.json({
       success: true,
       message: 'Evento enviado para Meta Conversions API',
       lead_id: leadId,
-      event_id: `kommo_${leadId}_${Math.floor(Date.now() / 1000)}`,
-      meta_response: metaResponse
+      event_id: metaResult.event_id,
+      meta_response: metaResult.response
     });
-    
+
   } catch (error) {
     console.error('[ERRO] Erro ao processar webhook:', error.message);
-    
+
     if (error.response) {
       console.error('[ERRO] Status:', error.response.status);
       console.error('[ERRO] Dados:', JSON.stringify(error.response.data, null, 2));
     }
-    
+
     console.log('=== FIM COM ERRO ===\n');
-    
+
     res.status(500).json({
       success: false,
       error: error.message,
@@ -332,20 +447,20 @@ app.post('/webhook/kommo', async (req, res) => {
 // Inicia o servidor
 app.listen(PORT, () => {
   console.log('╔════════════════════════════════════════════════╗');
-  console.log('║   Kommo → Meta Conversions API Integration     ║');
+  console.log('║   Kommo → Meta Conversions API Integration    ║');
   console.log('╚════════════════════════════════════════════════╝');
   console.log('');
-  console.log(`🚀 Servidor rodando na porta ${PORT}`);
-  console.log(`📍 Webhook URL: http://localhost:${PORT}/webhook/kommo`);
-  console.log(`💚 Health Check: http://localhost:${PORT}/health`);
+  console.log(`Servidor rodando na porta ${PORT}`);
+  console.log(`Webhook URL: http://localhost:${PORT}/webhook/kommo`);
+  console.log(`Health Check: http://localhost:${PORT}/health`);
   console.log('');
   console.log('Configuração:');
-  console.log(`  - Kommo Subdomain: ${KOMMO_SUBDOMAIN || '❌ NÃO CONFIGURADO'}`);
-  console.log(`  - Meta Pixel ID: ${META_PIXEL_ID || '❌ NÃO CONFIGURADO'}`);
-  console.log(`  - Event Name: ${EVENT_NAME}`);
-  console.log(`  - Event Value: ${EVENT_CURRENCY} ${EVENT_VALUE}`);
-  console.log(`  - Test Mode: ${META_TEST_EVENT_CODE ? '✓ Ativo' : '✗ Desativado'}`);
+  console.log(`- Kommo Subdomain: ${KOMMO_SUBDOMAIN || '❌ NÃO CONFIGURADO'}`);
+  console.log(`- Meta Pixel ID: ${META_PIXEL_ID || '❌ NÃO CONFIGURADO'}`);
+  console.log(`- Event Name: ${EVENT_NAME}`);
+  console.log(`- Event Value: ${EVENT_CURRENCY} ${EVENT_VALUE}`);
+  console.log(`- Test Mode: ${META_TEST_EVENT_CODE ? '✓ Ativo' : '✗ Desativado'}`);
   console.log('');
-  console.log('Pronto para receber webhooks! 🎉');
+  console.log('Pronto para receber webhooks!');
   console.log('');
 });
