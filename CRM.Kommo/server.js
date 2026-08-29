@@ -18,6 +18,28 @@ const EVENT_NAME = process.env.EVENT_NAME || 'Purchase';
 const EVENT_VALUE = parseFloat(process.env.EVENT_VALUE) || 37;
 const EVENT_CURRENCY = process.env.EVENT_CURRENCY || 'BRL';
 const META_TEST_EVENT_CODE = process.env.META_TEST_EVENT_CODE || null;
+// Controle simples para evitar envio duplicado do mesmo evento
+// Observação: no plano free do Render, isso fica em memória e pode resetar se o serviço reiniciar.
+const processedEvents = new Map();
+const DUPLICATE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
+
+function isDuplicateEvent(eventId) {
+  const now = Date.now();
+
+  // Limpa eventos expirados
+  for (const [key, expiresAt] of processedEvents.entries()) {
+    if (expiresAt <= now) {
+      processedEvents.delete(key);
+    }
+  }
+
+  if (processedEvents.has(eventId)) {
+    return true;
+  }
+
+  processedEvents.set(eventId, now + DUPLICATE_WINDOW_MS);
+  return false;
+}
 
 // Função para criar hash SHA256
 function hashSHA256(value) {
@@ -409,6 +431,19 @@ app.post('/webhook/kommo', async (req, res) => {
 
     // Event ID estável para evitar duplicidade do mesmo lead em caso de reenvio
     const eventId = `kommo_${EVENT_NAME.toLowerCase()}_${leadId}`;
+    // Evita enviar o mesmo evento de compra mais de uma vez
+if (isDuplicateEvent(eventId)) {
+  console.log('[DUPLICADO] Evento já processado recentemente:', eventId);
+  console.log('=== FIM SEM REENVIO ===\n');
+
+  return res.json({
+    success: true,
+    skipped: true,
+    reason: 'duplicate_event',
+    lead_id: leadId,
+    event_id: eventId
+  });
+}
 
     // Envia para Meta Conversions API
     const metaResult = await sendEventToMeta(leadId, userData, customData, eventId);
